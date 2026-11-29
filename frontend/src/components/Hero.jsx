@@ -33,7 +33,7 @@ const Hero = ({ query, setQuery, searchBooks, hasSearched }) => {
         
         {/* Subtitle */}
         <p className="mt-space-md font-body-lg text-lg sm:text-xl text-slate-600 max-w-2xl font-serif leading-relaxed">
-          Describe the exact feeling, sensory atmosphere, or narrative tension you crave. Our neural model decomposes your intuition across 7 emotional vectors to retrieve uncanny literary matches.
+          Describe the exact feeling, sensory atmosphere, or narrative tension you crave. Our neural model matches the meaning of your words to book descriptions, and scores every book across 7 emotions.
         </p>
         
         {/* Glassmorphic Search Console */}

@@ -1,22 +1,26 @@
-from fastapi import APIRouter, HTTPException, Query
-from typing import List, Optional
-from app.schemas import Book
-from data.data_processor import DataProcessor
-from langchain_chroma import Chroma
-import pandas as pd
-import time
 import threading
+from typing import List, Optional
+
+import numpy as np
+from fastapi import APIRouter
+from langchain_chroma import Chroma
+
+from app.schemas import Book
+from data.data_fetcher import GoogleBooksFetcher
+from data.data_processor import DataProcessor
 
 router = APIRouter()
 
-
-processor = DataProcessor(persist_directory="./chroma_db")
+# Load both models once at startup.
 processor = DataProcessor(persist_directory="./chroma_db")
 
 db_books = Chroma(
-    embedding_function=processor.embedding_function, 
+    embedding_function=processor.embedding_function,
     persist_directory=processor.persist_directory
 )
+
+EMOTIONS = ["joy", "sadness", "anger", "fear", "surprise", "disgust", "neutral"]
+
 CAT_MAP = {
     "Fiction": "subject:fiction",
     "Nonfiction": "subject:nonfiction",
@@ -85,226 +89,181 @@ KEYWORD_MAP = {
     "Religion": ["religion", "spiritual", "faith", "theology"],
     "True Crime": ["crime", "murder", "forensic"]
 }
-TONE_MAP = {
-    "Happy": "joy",
-    "Sad": "sadness",
-    "Suspenseful": "fear",
-    "Angry": "anger",
-    "Surprising": "surprise",
-    "Romantic": "joy",
-    "Inspiring": "joy",
-    "Dark": "sadness",
-    "Humorous": "joy",
-    "Intense": "fear",
-    "Relaxing": "neutral",
-    "Hopeful": "joy",
-    "Melancholic": "sadness",
-    "Curious": "surprise",
-    "Disturbing": "disgust",
-    "Emotional": "sadness",
-    "Mysterious": "surprise",
-    "Thoughtful": "neutral",
-    "Nostalgic": "joy"
-}
 
 
-def _save_to_chromadb(live_results: list):
-    """Background task: save live-fetched books to ChromaDB with quality filter + dedup + cap."""
-    try:
-        processor.update_vector_store_safe(live_results)
-    except Exception as e:
-        print(f"Background ChromaDB save failed (non-fatal): {e}")
+def _book_text(title: str, authors: str, description: str) -> str:
+    """Same text format that is embedded and stored in ChromaDB."""
+    return f"Title: {title}. Author: {authors or 'Unknown'}. Description: {description}"
 
 
-def _apply_tone_sorting(books: List[Book], tone: Optional[str]) -> List[Book]:
-    """Sort books by the emotion matching the user's selected tone."""
-    if tone and tone != "All":
-        target_emotion = TONE_MAP.get(tone)
-        if target_emotion:
-            books.sort(key=lambda x: getattr(x, target_emotion, 0.0) or 0.0, reverse=True)
+def _cosine_scores(query_vec: np.ndarray, vectors) -> List[float]:
+    """Cosine similarity between the query vector and each book vector."""
+    if len(vectors) == 0:
+        return []
+    matrix = np.asarray(vectors, dtype=float)
+    norms = np.linalg.norm(matrix, axis=1) * np.linalg.norm(query_vec)
+    norms[norms == 0] = 1e-12
+    return (matrix @ query_vec / norms).tolist()
+
+
+def _description_from_stored_text(text: str, isbn: str) -> str:
+    """
+    Return only the description from a stored ChromaDB document.
+    New books are stored as 'Title: ... Author: ... Description: ...';
+    older imported books are stored as '<isbn13> <description>'.
+    """
+    marker = "Description: "
+    if marker in text:
+        return text.split(marker, 1)[1].strip()
+    return text.replace(isbn, "", 1).strip()
+
+
+def _score_live_books(query_vec: np.ndarray, live_books: List[dict]) -> List[Book]:
+    """Embed live Google Books results and score them against the query."""
+    texts = [_book_text(b["title"], b.get("authors", ""), b["description"]) for b in live_books]
+    scores = _cosine_scores(query_vec, processor.embedding_function.embed_documents(texts))
+
+    books = []
+    for b_dict, score in zip(live_books, scores):
+        books.append(Book(
+            isbn13=b_dict.get("isbn13"),
+            title=b_dict.get("title"),
+            authors=b_dict.get("authors"),
+            categories=b_dict.get("categories"),
+            description=b_dict.get("description"),
+            thumbnail=b_dict.get("thumbnail"),
+            published_year=b_dict.get("published_year"),
+            num_pages=b_dict.get("num_pages"),
+            average_rating=b_dict.get("average_rating"),
+            match_score=score,
+            **{e: b_dict.get(e, 0.0) for e in EMOTIONS},
+        ))
     return books
 
 
-def _build_book_from_dict(b_dict: dict) -> Book:
-    """Convert a raw book dict to a Book pydantic model."""
-    return Book(
-        isbn13=b_dict.get("isbn13"),
-        title=b_dict.get("title"),
-        authors=b_dict.get("authors"),
-        categories=b_dict.get("categories"),
-        description=b_dict.get("description"),
-        thumbnail=b_dict.get("thumbnail"),
-        published_year=b_dict.get("published_year"),
-        num_pages=b_dict.get("num_pages"),
-        average_rating=b_dict.get("average_rating"),
-        joy=b_dict.get("joy", 0.0),
-        sadness=b_dict.get("sadness", 0.0),
-        anger=b_dict.get("anger", 0.0),
-        fear=b_dict.get("fear", 0.0),
-        surprise=b_dict.get("surprise", 0.0),
-        disgust=b_dict.get("disgust", 0.0),
-        neutral=b_dict.get("neutral", 0.0),
-        source="live"
-    )
-
-
-def _chromadb_fallback(query: str, category: Optional[str], limit: int) -> List[Book]:
+def _search_stored_books(query_vec: np.ndarray, category: Optional[str], k: int) -> List[Book]:
     """
-    Offline fallback: query ChromaDB when live fetch fails.
-    Returns books from the vector store with optional category filtering.
-    ChromaDB's top-k already returns results ranked by similarity.
+    Vector search over books already saved in ChromaDB.
+    Also used as the offline fallback when Google Books is unreachable.
     """
-    print("fallback: ChromaDB_offline_mode")
-    fallback_books = []
-    seen_isbns = set()
-
     try:
-        try:
-            db_count = db_books._collection.count()
-            print(f"chromadb_status: doc_count={db_count}")
-        except Exception:
-            print("Could not get ChromaDB count.")
-
-        results = db_books.similarity_search(query, k=limit + 20)
-        print(f"chromadb_search: results={len(results)} query='{query}'")
-
-        for res in results:
-            metadata = res.metadata
-            isbn = str(metadata.get("isbn13"))
-            
-            if isbn in seen_isbns:
-                continue
-            if category and category != "All":
-                db_cats = str(metadata.get("categories", "")).lower()
-                target_keywords = KEYWORD_MAP.get(category, [category.lower()])
-                if not any(k in db_cats for k in target_keywords):
-                    continue
-
-            description = res.page_content.replace(str(metadata.get("isbn13", "")), "", 1).strip()
-            
-            book = Book(
-                isbn13=isbn,
-                title=metadata.get("title", "Unknown Title"),
-                authors=str(metadata.get("authors", "Unknown Author")),
-                categories=str(metadata.get("categories", "Unknown Category")),
-                description=description,
-                thumbnail=metadata.get("thumbnail"),
-                joy=metadata.get("joy"),
-                sadness=metadata.get("sadness"),
-                anger=metadata.get("anger"),
-                fear=metadata.get("fear"),
-                surprise=metadata.get("surprise"),
-                disgust=metadata.get("disgust"),
-                neutral=metadata.get("neutral"),
-                source="offline"
-            )
-            fallback_books.append(book)
-            seen_isbns.add(isbn)
-            
-            if len(fallback_books) >= limit + 10:
-                break
-                
+        if db_books._collection.count() == 0:
+            return []
+        results = db_books._collection.query(
+            query_embeddings=[query_vec.tolist()],
+            n_results=k,
+            include=["documents", "metadatas", "embeddings"],
+        )
     except Exception as e:
-        import traceback
-        print(f"ChromaDB fallback error: {e}")
-        traceback.print_exc()
+        print(f"chromadb_search_error: {e}")
+        return []
 
-    print(f"fallback_complete: returned={len(fallback_books)}")
-    return fallback_books
+    docs = results["documents"][0]
+    metas = results["metadatas"][0]
+    scores = _cosine_scores(query_vec, results["embeddings"][0])
+
+    books = []
+    seen_isbns = set()
+    for text, meta, score in zip(docs, metas, scores):
+        isbn = str(meta.get("isbn13"))
+        if isbn in seen_isbns:
+            continue
+        if category and category != "All":
+            db_cats = str(meta.get("categories", "")).lower()
+            target_keywords = KEYWORD_MAP.get(category, [category.lower()])
+            if not any(kw in db_cats for kw in target_keywords):
+                continue
+
+        books.append(Book(
+            isbn13=isbn,
+            title=meta.get("title", "Unknown Title"),
+            authors=str(meta.get("authors", "Unknown Author")),
+            categories=str(meta.get("categories", "Unknown Category")),
+            description=_description_from_stored_text(text, isbn),
+            thumbnail=meta.get("thumbnail"),
+            match_score=score,
+            **{e: meta.get(e, 0.0) for e in EMOTIONS},
+        ))
+        seen_isbns.add(isbn)
+
+    print(f"chromadb_search: results={len(books)}")
+    return books
+
+
+def _rank(books: List[Book], query: str) -> List[Book]:
+    """
+    Rank by cosine similarity to the query (highest first), with two boosts:
+    1. a book whose title exactly matches the query goes first;
+    2. books by an author named in the query come next (for searches like "Agatha Christie").
+    """
+    q_lower = query.strip().lower()
+
+    def author_in_query(authors: str) -> bool:
+        names = [a.strip().lower() for a in (authors or "").split(";")]
+        return any(len(name) > 3 and name in q_lower for name in names)
+
+    def sort_key(b: Book):
+        exact_title = b.title.lower() == q_lower
+        return (not exact_title, not author_in_query(b.authors), -(b.match_score or 0.0))
+
+    return sorted(books, key=sort_key)
 
 
 @router.get("/recommend", response_model=List[Book])
 def recommend_books(
     query: str,
     category: Optional[str] = None,
-    tone: Optional[str] = None,
-    limit: int = 16
+    limit: int = 30,
 ):
-    print(f"Request: query='{query}', category='{category}', tone='{tone}'")
-
+    """
+    1. Fetch live books from Google Books and score their emotions.
+    2. Search books already saved in ChromaDB.
+    3. Score every book by cosine similarity to the query and rank them.
+    4. Save good new live books to ChromaDB in a background thread.
+    Tone sorting is done in the frontend using the emotion scores.
+    """
+    print(f"Request: query='{query}', category='{category}'")
 
     google_query = query
     if category and category != "All" and category in CAT_MAP:
         google_query += f" {CAT_MAP[category]}"
 
     live_results = []
-    live_success = False
-    
     try:
-        from data.data_fetcher import GoogleBooksFetcher
-        
-        fetcher = GoogleBooksFetcher()
-        print(f"live_fetch_start:{google_query}")
-        live_results = fetcher.fetch_books(query=google_query, max_results=30)
-        
+        live_results = GoogleBooksFetcher().fetch_books(query=google_query, max_results=30)
         if live_results:
-            print(f"emotion_analysis_start:{len(live_results)}")
             live_results = processor.process_emotions(live_results)
-            live_success = True
-            
     except Exception as e:
-        print(f"live_fetch_error:{e}")
+        print(f"live_fetch_error: {e}")
+        live_results = []
 
-    TARGET_TOTAL = 30
-    final_books = []
+    # Decide which live books are new BEFORE the background save adds them.
+    incoming_isbns = [str(b.get("isbn13")) for b in live_results if b.get("isbn13")]
+    existing_isbns = processor.get_existing_isbns(incoming_isbns) if incoming_isbns else set()
+    new_isbns = set(incoming_isbns) - existing_isbns
+
+    if live_results:
+        threading.Thread(
+            target=processor.update_vector_store_safe,
+            args=(list(live_results),),
+            daemon=True,
+        ).start()
+
+    query_vec = np.asarray(processor.embedding_function.embed_query(query), dtype=float)
+
+    final_books: List[Book] = []
     seen_isbns = set()
+    for book in _score_live_books(query_vec, live_results) + _search_stored_books(query_vec, category, 60):
+        if book.isbn13 in seen_isbns:
+            continue
+        book.source = "live" if book.isbn13 in new_isbns else "offline"
+        final_books.append(book)
+        seen_isbns.add(book.isbn13)
 
-    if live_success and live_results:
-        print("chromadb_bg_sync_start")
-        import threading
-        threading.Thread(target=processor.update_vector_store_safe, args=(live_results,), daemon=True).start()
-        
-        incoming_isbns = [str(b.get("isbn13")) for b in live_results if b.get("isbn13")]
-        existing_isbns = processor.get_existing_isbns(incoming_isbns) if incoming_isbns else set()
-        truly_live_isbns = set(incoming_isbns) - existing_isbns
-        
-        for b_dict in live_results:
-            final_books.append(_build_book_from_dict(b_dict))
-            seen_isbns.add(b_dict.get("isbn13"))
-    else:
-        truly_live_isbns = set()
-        
-    chroma_books = _chromadb_fallback(query, category, 40)
-    for fb in chroma_books:
-        if fb.isbn13 not in seen_isbns:
-            final_books.append(fb)
-            seen_isbns.add(fb.isbn13)
-    
-    for fb in final_books:
-        if fb.isbn13 in truly_live_isbns:
-            fb.source = "live"
-        else:
-            fb.source = "offline"
-            
-    from collections import Counter
-    authors_list = [b.authors for b in final_books if b.authors and b.authors != "Unknown Author" and b.authors != "Unknown"]
-    primary_author = None
-    if authors_list:
-        most_common = Counter(authors_list).most_common(1)
-        if most_common[0][1] > 2:
-            primary_author = most_common[0][0]
-            
-    q_lower = query.strip().lower()
-    
-    def rank_score(b):
-        score = 0
-        if primary_author and b.authors == primary_author:
-            score -= 2000
-            
-        title = b.title.lower()
-        if q_lower == title:
-            score -= 1000
-        elif q_lower in title:
-            score -= (100 - len(title))
-            
-        return score
-        
-    final_books.sort(key=rank_score)
-            
-    print(f"search_complete: total={len(final_books)} primary_author='{primary_author}'")
-    result = final_books
+    ranked = _rank(final_books, query)[:limit]
+    print(f"search_complete: total={len(ranked)}")
+    return ranked
 
-    return result
 
 @router.get("/categories")
 def get_categories():

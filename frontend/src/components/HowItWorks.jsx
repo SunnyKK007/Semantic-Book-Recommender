@@ -52,7 +52,7 @@ const HowItWorks = () => {
               7-Vector Deconstruction
             </h3>
             <p className="mt-space-sm font-body-sm text-sm text-slate-600 leading-relaxed">
-              Our MiniLM transformer model decomposes book synopses and queries across discrete affective coordinates: joy, sadness, fear, anger, surprise, disgust, and neutral atmosphere.
+              A DistilRoBERTa emotion model scores every book synopsis, sentence by sentence, across seven emotions: joy, sadness, fear, anger, surprise, disgust, and neutral. Pick a tone to sort results by these scores.
             </p>
           </div>
           <div className="mt-space-lg pt-space-sm border-t border-slate-200">
@@ -76,7 +76,7 @@ const HowItWorks = () => {
               Cosine Semantic Retrieval
             </h3>
             <p className="mt-space-sm font-body-sm text-sm text-slate-600 leading-relaxed">
-              ChromaDB calculates the multi-dimensional cosine similarity between your emotional profile and our library corpus, fetching works that mirror your specified mood trajectory.
+              Your query is compared with live Google Books results and books saved in ChromaDB. Every book is ranked by the cosine similarity between its vector and your query's vector, shown as a match percentage.
             </p>
           </div>
           <div className="mt-space-lg pt-space-sm border-t border-slate-200">

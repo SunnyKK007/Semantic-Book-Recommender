@@ -169,7 +169,7 @@ class DataProcessor:
         Safe version of update_vector_store with:
         - ISBN deduplication (skip books already in DB)
         - Quality filtering (skip low-quality books)
-        - DB size cap with LRU eviction (delete oldest when full)
+        - DB size cap with oldest-first eviction (delete the oldest saved books when full)
         
         Designed to be called from a background thread — never raises exceptions.
         """

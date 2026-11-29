@@ -14,6 +14,7 @@ FastAPI backend powering the Semantic Book Recommender.
 
 **Endpoints:**
 - `GET /` — Health check
-- `GET /recommend?query=...&category=...&tone=...` — Get book recommendations
+- `GET /recommend?query=...&category=...&limit=30` — Books ranked by cosine similarity to the query, with 7 emotion scores and a `match_score`
+- `GET /categories` — List of supported categories
 
 Built with FastAPI, HuggingFace Transformers, LangChain, and ChromaDB.

@@ -35,7 +35,10 @@ const BookCard = ({ book, onClick }) => {
   const c1 = topEmotion.colorClass;
   const c2 = secondEmotion.colorClass;
 
-  const resonanceScore = topEmotion.score > 0 ? topEmotion.score : 85;
+  // Cosine similarity between the search query and this book, from the backend.
+  const matchPercent = typeof book.match_score === 'number'
+    ? Math.max(0, Math.min(100, Math.round(book.match_score * 100)))
+    : null;
 
   return (
     <div 
@@ -58,6 +61,15 @@ const BookCard = ({ book, onClick }) => {
         <div className="absolute inset-0 bg-gradient-to-t from-slate-900/80 via-transparent to-transparent pointer-events-none"></div>
         
         
+        {matchPercent !== null && (
+          <div
+            className="absolute top-3 right-3 px-2.5 py-1 rounded-lg bg-white/90 backdrop-blur-sm text-slate-900 font-label-sm text-xs font-semibold shadow-sm border border-white/60"
+            title="How close this book's description is to your search, by meaning (cosine similarity)"
+          >
+            {matchPercent}% match
+          </div>
+        )}
+
         {/* Genre/Source Tag */}
         <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded-lg bg-white/90 backdrop-blur-sm text-slate-900 font-label-sm text-xs font-semibold shadow-sm border border-white/60">
           {book.categories || "Fiction"}

@@ -19,3 +19,5 @@ class Book(BaseModel):
     disgust: Optional[float] = 0.0
     neutral: Optional[float] = 0.0
     source: Optional[str] = None
+    # Cosine similarity between the query and the book text (higher = closer in meaning).
+    match_score: Optional[float] = None
